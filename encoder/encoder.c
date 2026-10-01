@@ -27,6 +27,8 @@
 
 #include "common/common.h"
 
+#include <time.h>
+
 #include "set.h"
 #include "analyse.h"
 #include "ratecontrol.h"
@@ -1539,6 +1541,11 @@ x264_t *x264_encoder_open( x264_param_t *param, void *api )
     /* Save pointer to bit depth independent interface */
     h->api = api;
 
+    const char *latency_sei_env = getenv( "X264_LATENCY_SEI" );
+    h->b_latency_sei = !latency_sei_env || strcmp( latency_sei_env, "0" );
+    x264_log( h, X264_LOG_INFO, "latency SEI %s (X264_LATENCY_SEI=%s)\n", h->b_latency_sei ? "on" : "off",
+              latency_sei_env ? latency_sei_env : "unset" );
+
 #if HAVE_INTEL_DISPATCHER
     x264_intel_dispatcher_override();
 #endif
@@ -2080,7 +2087,8 @@ static int encoder_encapsulate_nals( x264_t *h, int start )
     for( int i = start; i < h->out.i_nal; i++ )
     {
         h->out.nal[i].b_long_startcode = !i || h->out.nal[i].i_type == NAL_SPS || h->out.nal[i].i_type == NAL_PPS ||
-                                         h->param.i_avcintra_class;
+                                         h->param.i_avcintra_class ||
+                                         (h->thread[0]->b_latency_sei && h->out.nal[i].i_type == NAL_SEI);
         x264_nal_encode( h, nal_buffer, &h->out.nal[i] );
         nal_buffer += h->out.nal[i].i_payload;
     }
@@ -3901,6 +3909,54 @@ int     x264_encoder_encode( x264_t *h,
     return encoder_frame_end( thread_oldest, thread_current, pp_nal, pi_nal, pic_out );
 }
 
+static uint64_t latency_sei_realtime_ns( void )
+{
+    struct timespec ts;
+#ifdef _WIN32
+    timespec_get( &ts, TIME_UTC );
+#else
+    clock_gettime( CLOCK_REALTIME, &ts );
+#endif
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static char latency_sei_frame_type( x264_frame_t *frame )
+{
+    if( frame->b_keyframe || IS_X264_TYPE_I( frame->i_type ) )
+        return 'I';
+    return IS_X264_TYPE_B( frame->i_type ) ? 'B' : 'P';
+}
+
+/* 16-byte UUID followed by t0 (ns), frame seq and
+ * frame type as ASCII hex. ASCII never needs emulation prevention. */
+#define LATENCY_SEI_UUID "benchmark-sei-ts"
+#define LATENCY_SEI_UUID_SIZE 16
+#define LATENCY_SEI_PAYLOAD_SIZE 42
+
+static int latency_sei_write( x264_t *h )
+{
+    x264_t *h0 = h->thread[0];
+    char payload[LATENCY_SEI_PAYLOAD_SIZE + 1];
+
+    memcpy( payload, LATENCY_SEI_UUID, LATENCY_SEI_UUID_SIZE );
+    snprintf( payload + LATENCY_SEI_UUID_SIZE, sizeof(payload) - LATENCY_SEI_UUID_SIZE, "%016"PRIx64"%08"PRIx32"%02x",
+              latency_sei_realtime_ns(), h0->i_latency_sei_seq++, (uint8_t)latency_sei_frame_type( h->fenc ) );
+
+    nal_start( h, NAL_SEI, NAL_PRIORITY_DISPOSABLE );
+    x264_sei_write( &h->out.bs, (uint8_t *)payload, LATENCY_SEI_PAYLOAD_SIZE, SEI_USER_DATA_UNREGISTERED );
+    if( nal_end( h ) )
+        return -1;
+
+    /* SEIs must precede the first VCL NAL of the access unit. */
+    int idx = 0;
+    while( idx < h->out.i_nal - 1 && h->out.nal[idx].i_type != NAL_SLICE && h->out.nal[idx].i_type != NAL_SLICE_IDR )
+        idx++;
+    x264_nal_t nal_tmp = h->out.nal[h->out.i_nal-1];
+    memmove( &h->out.nal[idx+1], &h->out.nal[idx], (h->out.i_nal-idx-1)*sizeof(x264_nal_t) );
+    h->out.nal[idx] = nal_tmp;
+    return 0;
+}
+
 static int encoder_frame_end( x264_t *h, x264_t *thread_current,
                               x264_nal_t **pp_nal, int *pi_nal,
                               x264_picture_t *pic_out )
@@ -3939,6 +3995,9 @@ static int encoder_frame_end( x264_t *h, x264_t *thread_current,
         memmove( &h->out.nal[idx+1], &h->out.nal[idx], (h->out.i_nal-idx-1)*sizeof(x264_nal_t) );
         h->out.nal[idx] = nal_tmp;
     }
+
+    if( h->thread[0]->b_latency_sei && latency_sei_write( h ) )
+        return -1;
 
     int frame_size = encoder_encapsulate_nals( h, 0 );
     if( frame_size < 0 )

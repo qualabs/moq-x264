@@ -298,6 +298,11 @@ struct x264_t
         bs_t        bs;
     } out;
 
+    /* Latency SEI (benchmark): on unless X264_LATENCY_SEI=0, read at encoder
+     * open. The output-order counter is only used on thread[0]. */
+    int             b_latency_sei;
+    uint32_t        i_latency_sei_seq;
+
     uint8_t *nal_buffer;
     int      nal_buffer_size;
 
